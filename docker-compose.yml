@@ -1,0 +1,25 @@
+services:
+  todo-app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: todo-cicd-app:latest
+    container_name: todo-cicd-app
+    ports:
+      - "5000:5000"
+    environment:
+      - DATABASE_PATH=/app/data/tasks.db
+      - FLASK_DEBUG=false
+    volumes:
+      - todo_data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  todo_data:
+    driver: local

@@ -1,0 +1,229 @@
+name: CI/CD Pipeline - TaskFlow To-Do App
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci-test-and-quality:
+    name: Test, Coverage, Code Quality & SAST
+    runs-on: ubuntu-latest
+
+    steps:
+      # STAGE 1: CHECKOUT
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # STAGE 2: SETUP
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      # STAGE 3: UNIT TESTING
+      - name: Run Unit Tests
+        run: pytest tests/test_unit.py -v --junitxml=reports/unit-results.xml
+
+      # STAGE 4: INTEGRATION TESTING
+      - name: Run Integration Tests
+        run: pytest tests/test_integration.py -v --junitxml=reports/integration-results.xml
+
+      # STAGE 5: API TESTING
+      - name: Run API Tests
+        run: pytest tests/test_api.py -v --junitxml=reports/api-results.xml
+
+      - name: Run Regression & Performance Tests
+        run: pytest tests/test_regression.py tests/test_performance.py -v
+
+      # STAGE 6: CODE COVERAGE
+      - name: Generate Code Coverage Report
+        run: |
+          pytest tests/test_unit.py tests/test_integration.py tests/test_api.py tests/test_regression.py tests/test_smoke.py \
+            --cov=app --cov-report=xml:coverage.xml --cov-report=term-missing
+
+      # STAGE 8: SECURITY TESTING (SAST - Bandit)
+      - name: Run Bandit Security Scan
+        run: |
+          mkdir -p reports
+          bandit -r app -ll -f json -o reports/bandit-report.json
+          bandit -r app -ll
+
+      # STAGE 7: CODE QUALITY (SonarQube)
+      - name: Run SonarQube Analysis
+        if: ${{ secrets.SONAR_TOKEN != '' && secrets.SONAR_HOST_URL != '' }}
+        uses: SonarSource/sonarqube-scan-action@v4
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+
+      - name: Notice when SonarQube secrets are not configured
+        if: ${{ secrets.SONAR_TOKEN == '' || secrets.SONAR_HOST_URL == '' }}
+        run: |
+          echo "SonarQube scan skipped: configure SONAR_TOKEN and SONAR_HOST_URL in GitHub Secrets to enable."
+
+      - name: Upload Test, Coverage & Security Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-reports
+          path: |
+            coverage.xml
+            reports/
+
+  docker-build-and-scan:
+    name: Docker Build & Trivy Container Scan
+    runs-on: ubuntu-latest
+    needs: ci-test-and-quality
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # STAGE 9: DOCKER BUILD
+      - name: Build Docker image
+        run: |
+          docker build -t todo-cicd-app:${{ github.sha }} -t todo-cicd-app:latest .
+
+      # STAGE 10: CONTAINER SECURITY
+      - name: Scan Docker image with Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: "todo-cicd-app:${{ github.sha }}"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: "os,library"
+          severity: "CRITICAL"
+
+      - name: Save Trivy full report artifact
+        if: always()
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: "todo-cicd-app:${{ github.sha }}"
+          format: "table"
+          output: "trivy-report.txt"
+          ignore-unfixed: true
+          severity: "CRITICAL,HIGH"
+
+      - name: Save Docker image artifact for deployment
+        run: docker save todo-cicd-app:${{ github.sha }} -o todo-image.tar
+
+      - name: Upload Docker image & Trivy report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-build-artifacts
+          path: |
+            todo-image.tar
+            trivy-report.txt
+          retention-days: 1
+
+  deploy-and-verify:
+    name: Deploy with Docker Compose & Post-Deployment Testing
+    runs-on: ubuntu-latest
+    needs: [ci-test-and-quality, docker-build-and-scan]
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Download Docker image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: docker-build-artifacts
+
+      # STAGE 11: DEPLOYMENT
+      - name: Load image and deploy via Docker Compose
+        run: |
+          docker load -i todo-image.tar
+          docker tag todo-cicd-app:${{ github.sha }} todo-cicd-app:latest
+          docker compose up -d --no-build
+
+      - name: Wait for application health check
+        run: |
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:5000/health; then
+              echo "Application is healthy!"
+              exit 0
+            fi
+            echo "Waiting for application ($i/30)..."
+            sleep 2
+          done
+          docker compose logs
+          exit 1
+
+      # STAGE 12: POST-DEPLOYMENT TESTING
+      - name: Run Smoke Tests against deployed container
+        env:
+          APP_URL: http://127.0.0.1:5000
+        run: pytest tests/test_smoke.py -v
+
+      - name: Run Selenium Functional Tests against deployed container
+        env:
+          APP_URL: http://127.0.0.1:5000
+        run: pytest tests/test_functional.py -v
+
+      - name: Run OWASP ZAP Baseline Scan
+        run: |
+          mkdir -p zap-reports
+          set +e
+          docker run --rm --network host -v "${{ github.workspace }}/zap-reports:/zap/wrk:rw" \
+            ghcr.io/zaproxy/zaproxy:stable zap-baseline.py \
+            -t http://127.0.0.1:5000 -r zap-report.html
+          ZAP_EXIT=$?
+          set -e
+          echo "OWASP ZAP exited with code $ZAP_EXIT"
+          if [ "$ZAP_EXIT" -eq 1 ]; then
+            echo "OWASP ZAP reported high-severity failure."
+            exit 1
+          fi
+
+      - name: Upload OWASP ZAP report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zap-security-report
+          path: zap-reports/
+
+      # STAGE 13: REPORTING
+      - name: Publish Pipeline Summary
+        if: always()
+        run: |
+          {
+            echo "## TaskFlow CI/CD Pipeline Summary"
+            echo "- **Commit:** \`${{ github.sha }}\`"
+            echo "- **Branch:** \`${{ github.ref_name }}\`"
+            echo "- **Tests:** Unit, Integration, API, Regression, Performance, Smoke, Selenium Functional"
+            echo "- **Security:** Bandit SAST, Trivy Container Scan, OWASP ZAP Baseline Scan"
+            echo "- **Deployment:** Verified with Docker Compose on \`http://127.0.0.1:5000\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Tear down staging container
+        if: always()
+        run: docker compose down -v
