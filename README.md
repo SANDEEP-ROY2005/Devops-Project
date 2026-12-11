@@ -398,7 +398,7 @@ Add screenshots of your running app and CI/CD runs here after pushing:
 
 ---
 
-## 18. Future Enhancements
+## 18. Future Enhancements.
 
 - Due dates, reminders, and search/filtering by priority.
 - User authentication (Flask-Login / JWT) for multi-user task lists.
